@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C6SEBridge - c6se Plugin Bridge / c6se 插件桥接 0.2.0: host mod of one Civ6DllLoader GameCore plugin that implements
+     the c6se plugin interface, so that c6se mods (for example Workable 4th Ring, Policy Obsolescence Tweaks) keep working
+     when Civ6DllLoader GameCore plugins are enabled. It loads only the c6se plugins of mods enabled in the current game,
+     unchanged, from the player's own copies; it ships no file of any c6se mod.
+     It carries the shell and the runtime of the official Civ6DllLoader 1.5.5 release, unchanged and with the loader
+     author's permission (THIRD_PARTY_Civ6DllLoader.txt): while the loader is not installed,
+     Config/C6SEBridge_LoaderShell.sql points the Gathering Storm GameCore at the shell, which installs the loader once
+     and asks for a restart. InGameActions holds one inert ImportFiles only to keep this AffectsSavedGames=0 mod in the
+     game's mods when a game starts, so that the SQL runs.
+     Log: %LOCALAPPDATA%\Firaxis Games\Sid Meier's Civilization VI\Logs\C6SEBridge.log -->
+<Mod id="943f27a7-8a7b-4cbc-aac5-0496de1c119a" version="3">
+  <Properties>
+    <Name>LOC_C6SEBRIDGE_NAME</Name>
+    <Description>LOC_C6SEBRIDGE_DESCRIPTION</Description>
+    <Teaser>LOC_C6SEBRIDGE_TEASER</Teaser>
+    <Authors>bingyang1132</Authors>
+    <AffectsSavedGames>0</AffectsSavedGames>
+    <CompatibleVersions>1.2,2.0</CompatibleVersions>
+  </Properties>
+  <LocalizedText>
+    <Text id="LOC_C6SEBRIDGE_NAME">
+      <en_US>c6se Plugin Bridge</en_US>
+      <zh_Hans_CN>c6se 插件桥接</zh_Hans_CN>
+    </Text>
+    <Text id="LOC_C6SEBRIDGE_TEASER">
+      <en_US>Lets c6se mods such as Workable 4th Ring and Policy Obsolescence Tweaks work together with Civ6DllLoader mods. Loader included.</en_US>
+      <zh_Hans_CN>让四环上人口、政策卡过期修复这类 c6se 模组和 Civ6DllLoader 模组一起生效。自带加载器。</zh_Hans_CN>
+    </Text>
+    <Text id="LOC_C6SEBRIDGE_DESCRIPTION">
+      <en_US>Version 0.2.0. Lets mods that use the c6se plugin shell (for example Workable 4th Ring and Policy Obsolescence Tweaks by PhantomJ_M) work in the same game as Civ6DllLoader mods. Without it, as soon as any Civ6DllLoader GameCore mod is enabled, those c6se mods silently do nothing. This mod implements the c6se plugin interface inside Civ6DllLoader and runs their plugins unchanged. Only the c6se plugins of mods enabled in the current game are loaded. Your c6se mods stay as they are; this mod ships none of their files. Enable it together with the c6se mods you use. Requires Gathering Storm and Civ6DllLoader (included: the first game installs it and asks for one restart). Steam version 1.0.12.74 only; if anything does not match, it does nothing and writes why to Logs/C6SEBridge.log. Community Extension is not supported (this mod stays off). Multiplayer not tested (all players need the same mods). Saves do not depend on this mod.[NEWLINE][NEWLINE]Author: bingyang1132</en_US>
+      <zh_Hans_CN>版本 0.2.0。让使用 c6se 插件外壳的模组（例如 PhantomJ_M 的“四环上人口”“政策卡过期修复”）和 Civ6DllLoader 模组在同一局里一起生效。没有本模组时，只要启用了任何 Civ6DllLoader 游戏核心模组，这些 c6se 模组就会悄悄失效。本模组在 Civ6DllLoader 里实现了 c6se 插件接口，原样运行它们的插件。只加载本局已启用的模组里的 c6se 插件。你的 c6se 模组保持原样，本模组不附带它们的任何文件。和你要用的 c6se 模组一起启用即可。需要“风云变幻”和 Civ6DllLoader（已附带：第一次开局自动安装，提示重启一次）。只支持 Steam 版 1.0.12.74；有任何对不上时什么都不做，原因写在 Logs/C6SEBridge.log。不支持 Community Extension（社区扩展），启用它时本模组不做任何事。联机没有测试过（所有玩家需要相同的模组）。存档不依赖本模组。[NEWLINE][NEWLINE]作者：bingyang1132</zh_Hans_CN>
+    </Text>
+  </LocalizedText>
+  <Dependencies>
+    <Mod id="4873eb62-8ccc-4574-b784-dda455e74e68" title="Expansion: Gathering Storm" />
+  </Dependencies>
+  <FrontEndActions>
+    <UpdateDatabase id="C6SEBridge_LoaderShell">
+      <Properties>
+        <LoadOrder>100</LoadOrder>
+      </Properties>
+      <File>Config/C6SEBridge_LoaderShell.sql</File>
+    </UpdateDatabase>
+  </FrontEndActions>
+  <InGameActions>
+    <ImportFiles id="C6SEBridge_InGameMarker">
+      <Properties>
+        <LoadOrder>100</LoadOrder>
+      </Properties>
+      <File>Config/C6SEBridge_InGame.txt</File>
+    </ImportFiles>
+  </InGameActions>
+  <Files>
+    <File>Config/C6SEBridge_LoaderShell.sql</File>
+    <File>Config/C6SEBridge_InGame.txt</File>
+    <File>Binaries/Win64/GameCore_XP2_Shell_FinalRelease.dll</File>
+    <File>Binaries/Win64/Civ6DllLoader.runtime.dll</File>
+    <File>Binaries/Win64/Plugins/GameCore/C6SEBridge.dll</File>
+  </Files>
+</Mod>

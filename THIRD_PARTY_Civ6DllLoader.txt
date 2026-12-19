@@ -1,0 +1,47 @@
+第三方文件说明 / Third-party files: Civ6DllLoader 1.5.5
+=====================================================================
+
+中文
+----
+本模组（c6se 插件桥接）的模组文件夹里，下面两个文件不是本模组作者写的。它们来自 Civ6DllLoader 1.5.5
+的官方发布包，原样未改，经加载器作者同意随附：
+
+  Binaries\Win64\GameCore_XP2_Shell_FinalRelease.dll   薄壳（首次安装器）
+    sha256 3a582c18352e37835cbf19ecfc7bb35fe85b8d611b3b8163d007b18e258d6391
+  Binaries\Win64\Civ6DllLoader.runtime.dll         加载器本体
+    sha256 828591a4fe4a2b5a9443fdc66bc8f163caf30395973d80f59f2674692afc438d
+
+来源：https://github.com/sociometry/Civ6DllLoader（Releases 页的 Civ6DllLoader-1.5.5.zip，sha256 814d8f5feb4589bc3529e54fee209bc19a24ef7d3c12bbd2a5442600516c1248；
+两个文件与包内 SHA256SUMS.txt 一致）。源码仓库里没有这两个文件，只有创意工坊条目和 Releases 页的 zip 里有。
+
+作用：开局时，Config\C6SEBridge_LoaderShell.sql 让游戏通过这个薄壳加载“风云变幻”的游戏核心。还没装加载器时，
+薄壳把加载器复制到游戏 exe 所在文件夹并改名为 winmm.dll，然后提示重启；加载器再加载本模组的插件
+（Binaries\Win64\Plugins\GameCore\C6SEBridge.dll）。加载器以后按自己的规则自动更新。
+
+许可：本模组的 MIT 许可（LICENSE / LICENSE.txt）只适用于本模组作者的文件，不适用于这两个文件。这两个文件的权利
+属于 Civ6DllLoader 的作者，使用条件以 https://github.com/sociometry/Civ6DllLoader 为准。构建插件需要的 SDK\HookAPI.h 也属于 Civ6DllLoader，
+不随本模组分发，请从上面的发布包获取（sha256 e1c74f2e8800b07c107e499a3d6ce1c6ed8f7fd94d319995619b354b016ae8f5）。
+
+English
+-------
+Two files in the mod folder of this mod (c6se Plugin Bridge) were not written by this mod's author. They come from the
+official release of Civ6DllLoader 1.5.5, unchanged, and are included with the loader author's permission:
+
+  Binaries\Win64\GameCore_XP2_Shell_FinalRelease.dll   shell (first-time installer)
+    sha256 3a582c18352e37835cbf19ecfc7bb35fe85b8d611b3b8163d007b18e258d6391
+  Binaries\Win64\Civ6DllLoader.runtime.dll         the loader itself
+    sha256 828591a4fe4a2b5a9443fdc66bc8f163caf30395973d80f59f2674692afc438d
+
+Source: https://github.com/sociometry/Civ6DllLoader (Civ6DllLoader-1.5.5.zip on the Releases page, sha256 814d8f5feb4589bc3529e54fee209bc19a24ef7d3c12bbd2a5442600516c1248;
+both files match the SHA256SUMS.txt in it). The source repository does not contain these files; only the Workshop item
+and the zip on the Releases page do.
+
+What they do: when a game starts, Config\C6SEBridge_LoaderShell.sql makes the game load the Gathering Storm GameCore
+through this shell. If the loader is not installed yet, the shell copies it into the folder of the game's exe as
+winmm.dll and asks for a restart; the loader then loads this mod's plugin (Binaries\Win64\Plugins\GameCore\C6SEBridge.dll).
+The loader updates itself by its own rules.
+
+License: this mod's MIT license (LICENSE / LICENSE.txt) covers only the files of this mod's author, not these two files.
+They belong to the author of Civ6DllLoader; see https://github.com/sociometry/Civ6DllLoader for the terms of use. SDK\HookAPI.h, which is needed to
+build the plugin, also belongs to Civ6DllLoader and is not distributed with this mod; get it from the release above
+(sha256 e1c74f2e8800b07c107e499a3d6ce1c6ed8f7fd94d319995619b354b016ae8f5).

@@ -1,0 +1,3 @@
+c6se Plugin Bridge: marker file of an inert in-game component (ImportFiles); nothing reads it.
+It keeps this AffectsSavedGames=0 mod in the game's mods when a game is started or loaded, so the front-end
+Config/C6SEBridge_LoaderShell.sql runs and the bundled Civ6DllLoader shell can install the loader.
