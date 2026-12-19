@@ -4,7 +4,7 @@
 
 A *Civilization VI: Gathering Storm* mod that lets mods using the c6se plugin shell (for example PhantomJ_M's [Workable 4th Ring](https://steamcommunity.com/sharedfiles/filedetails/?id=3220078106) and [Policy Obsolescence Tweaks](https://steamcommunity.com/sharedfiles/filedetails/?id=3673097433)) work in the same game as [Civ6DllLoader](https://github.com/sociometry/Civ6DllLoader) mods. It is itself a Civ6DllLoader GameCore plugin; the loader is included.
 
-Version 0.2.0. Steam Workshop: the item is not uploaded yet.
+Version 0.2.0. Steam Workshop: <https://steamcommunity.com/sharedfiles/filedetails/?id=3858593430>
 
 ## Why it is needed
 

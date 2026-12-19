@@ -4,7 +4,7 @@
 
 《文明 VI：风云变幻》模组：让使用 c6se 插件外壳的模组（例如 PhantomJ_M 的[四环上人口](https://steamcommunity.com/sharedfiles/filedetails/?id=3220078106)、[政策卡过期修复](https://steamcommunity.com/sharedfiles/filedetails/?id=3673097433)）和 [Civ6DllLoader](https://github.com/sociometry/Civ6DllLoader) 模组在同一局里一起生效。它本身是一个 Civ6DllLoader 游戏核心插件，加载器已随附。
 
-版本 0.2.0。创意工坊：条目尚未上传。
+版本 0.2.0。创意工坊：<https://steamcommunity.com/sharedfiles/filedetails/?id=3858593430>
 
 ## 为什么需要它
 
