@@ -55,7 +55,7 @@ c6se 模组不用停用：它们和本模组一起启用时，加载器照样会
 
 - c6se 插件外壳和四环上人口（Workable 4th Ring）、政策卡过期修复（Policy Obsolescence Tweaks）都是 PhantomJ_M 的作品，本模组运行的就是他的插件。感谢 PhantomJ_M。
 - 感谢 Civ6DllLoader 的作者 [sociometry](https://github.com/sociometry)。薄壳和加载器本体经加载器作者同意随附（原样未改，见 [THIRD_PARTY_Civ6DllLoader.txt](THIRD_PARTY_Civ6DllLoader.txt)）：<https://github.com/sociometry/Civ6DllLoader>。
-- 本项目在 Claude 的帮助下完成。
+- 感谢 Claude 的协助。此致谢仅针对这份工作本身，不代表对任何公司的认可。
 
 ## 从源码构建
 

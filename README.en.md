@@ -55,7 +55,7 @@ Log: `%LOCALAPPDATA%\Firaxis Games\Sid Meier's Civilization VI\Logs\C6SEBridge.l
 
 - The c6se plugin shell, Workable 4th Ring (四环上人口) and Policy Obsolescence Tweaks (政策卡过期修复) are the work of PhantomJ_M; this mod runs his plugins. Thanks to PhantomJ_M.
 - Thanks to [sociometry](https://github.com/sociometry), the author of Civ6DllLoader. The shell and the runtime are included with the loader author's permission (unchanged, see [THIRD_PARTY_Civ6DllLoader.txt](THIRD_PARTY_Civ6DllLoader.txt)): <https://github.com/sociometry/Civ6DllLoader>.
-- Made with Claude's help.
+- Thanks to Claude for its help. This credit is for the work itself and is not an endorsement of any company.
 
 ## Building from source
 
