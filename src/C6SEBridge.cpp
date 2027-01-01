@@ -2,7 +2,6 @@
 #define CIV6_PLUGIN_GAMECORE
 #endif
 #include "HookAPI.h"
-#include "C6SEAbi.h"
 #include <bcrypt.h>
 #include <shlobj.h>
 #include <share.h>
@@ -10,6 +9,8 @@
 #include <stdio.h>
 #include <wctype.h>
 #include <algorithm>
+#include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -21,18 +22,17 @@
 
 namespace c6sebridge {
 
-using namespace c6se;
-
 static const char* const kPlugin  = "C6SEBridge";
-static const char* const kVersion = "0.2.0";
+static const char* const kVersion = "0.3.0";
 
 static const char* const kCommunityExtensionId = "3351473b-0746-417a-a618-2b66a04d8f3d";
-static const wchar_t* const kShellFile   = L"GameCore_XP2_Loader_FinalRelease.dll";
-static const wchar_t* const kAddrLibFile = L"AddrLib.bin";
+static const wchar_t* const kShellFile    = L"GameCore_Loader_FinalRelease.dll";
+static const wchar_t* const kOldShellFile = L"GameCore_XP2_Loader_FinalRelease.dll";
+static const wchar_t* const kAddrLibFile  = L"AddrLib.bin";
 
-struct ExeHelperSet { uintptr_t rva[3]; uint32_t addrLibId[3]; };
-static const ExeHelperSet kExeDx11 = { {0x100240, 0x1003d0, 0x1003f0}, {0xa50, 0xa51, 0xa52} };
-static const ExeHelperSet kExeDx12 = { {0x100c00, 0x100d90, 0x100db0}, {0x807, 0x808, 0x809} };
+struct ExeHelperSet { uintptr_t rva[3]; };
+static const ExeHelperSet kExeDx11 = { {0x100240, 0x1003d0, 0x1003f0} };
+static const ExeHelperSet kExeDx12 = { {0x100c00, 0x100d90, 0x100db0} };
 
 static const char kPatGetConfiguration[] = "48 83 EC 38 48 8B 05 ?? ?? ?? ?? 48 85 C0 75 54";
 
@@ -40,22 +40,11 @@ static const char kPatModCount[] = "48 8B 89 88 00 00 00 48 8D 15 ?? ?? ?? ?? E9
 
 static const char kPatModName[] = "48 8B 89 88 00 00 00 4C 8D 0D ?? ?? ?? ?? 44 8B C2 48 8D 15 ?? ?? ?? ?? E9 ?? ?? ?? ??";
 
-static const uintptr_t kRvaStartupGame    = 0x46be0;
-static const uintptr_t kRvaPostInitialize = 0x463a0;
-static const uint32_t  kIdStartupGame     = 0x531;
-static const uint32_t  kIdPostInitialize  = 0x52a;
-
 typedef void* (__fastcall* FnGetConfiguration)();
 typedef int (__fastcall* FnModCount)(void* config);
 typedef const char* (__fastcall* FnModName)(void* config, int index);
 typedef void* (__cdecl* FnCreateGameContext)();
-typedef void (__fastcall* FnStartupGame)(void* self);
-typedef void (__fastcall* FnPostInitialize)(void* self, bool flag);
-typedef void* (__cdecl* FnGetPlugin)(void* c6se);
-typedef void (__cdecl* FnDestroyPlugin)(void* plugin);
-typedef int (__fastcall* FnLoadOrder)(void* plugin);
-typedef bool (__fastcall* FnNeverRemove)(void* plugin);
-typedef void (__cdecl* FnAlignedFree)(void* p);
+typedef void (__cdecl* FnDestroyGameContext)(void* context);
 
 struct TestHooks {
     std::wstring exePath;
@@ -64,7 +53,6 @@ struct TestHooks {
     uint64_t versionPacked = 0;
     uint32_t exeKind = 0;
     std::vector<std::wstring> roots;
-    std::wstring ownPath;
     std::wstring logPath;
 };
 static TestHooks* g_test = nullptr;
@@ -79,14 +67,6 @@ static std::string U8(const std::wstring& w) {
     if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), &s[0], n, nullptr, nullptr);
     return s;
 }
-static std::wstring Wide(const std::string& s) {
-    if (s.empty()) return std::wstring();
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n > 0 ? n : 0), L'\0');
-    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &w[0], n);
-    return w;
-}
-
 static void Log(const char* fmt, ...) {
     char line[2048];
     va_list ap;
@@ -218,67 +198,6 @@ static size_t ImageSize(const void* base) {
     return nt ? nt->OptionalHeader.SizeOfImage : 0;
 }
 
-static uint32_t ExportRva(const uint8_t* base, const char* name) {
-    const IMAGE_NT_HEADERS64* nt = NtHeaders(base);
-    if (!nt) return 0;
-    const uint32_t size = nt->OptionalHeader.SizeOfImage;
-    const IMAGE_DATA_DIRECTORY& d = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (!d.VirtualAddress || d.VirtualAddress + sizeof(IMAGE_EXPORT_DIRECTORY) > size) return 0;
-    const IMAGE_EXPORT_DIRECTORY* e = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + d.VirtualAddress);
-    if (e->AddressOfNames + 4ull * e->NumberOfNames > size || e->AddressOfNameOrdinals + 2ull * e->NumberOfNames > size ||
-        e->AddressOfFunctions + 4ull * e->NumberOfFunctions > size)
-        return 0;
-    const uint32_t* names = reinterpret_cast<const uint32_t*>(base + e->AddressOfNames);
-    const uint16_t* ords = reinterpret_cast<const uint16_t*>(base + e->AddressOfNameOrdinals);
-    const uint32_t* funcs = reinterpret_cast<const uint32_t*>(base + e->AddressOfFunctions);
-    const size_t want = strlen(name);
-    for (uint32_t i = 0; i < e->NumberOfNames; ++i) {
-        if (names[i] >= size || names[i] + want + 1 > size) continue;
-        if (memcmp(base + names[i], name, want + 1) != 0) continue;
-        if (ords[i] >= e->NumberOfFunctions) return 0;
-        return funcs[ords[i]] < size ? funcs[ords[i]] : 0;
-    }
-    return 0;
-}
-
-static std::string ModuleTag(const void* addr) {
-    HMODULE m = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            static_cast<LPCWSTR>(addr), &m) || !m) {
-        char b[32];
-        sprintf_s(b, "%p", addr);
-        return b;
-    }
-    wchar_t path[1024];
-    const DWORD n = GetModuleFileNameW(m, path, 1024);
-    char b[64];
-    sprintf_s(b, "+0x%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(m)));
-    return U8(n ? BaseName(std::wstring(path, n)) : L"?") + b;
-}
-
-static DWORD SehFire(void (*fn)(void*, void*), void* ctx, void* payload) {
-    __try { fn(ctx, payload); return 0; } __except (EXCEPTION_EXECUTE_HANDLER) { return GetExceptionCode(); }
-}
-static DWORD SehGetPlugin(FnGetPlugin fn, void* c6, void** out) {
-    __try { *out = fn(c6); return 0; } __except (EXCEPTION_EXECUTE_HANDLER) { *out = nullptr; return GetExceptionCode(); }
-}
-static DWORD SehDestroy(FnDestroyPlugin fn, void* plugin) {
-    __try { fn(plugin); return 0; } __except (EXCEPTION_EXECUTE_HANDLER) { return GetExceptionCode(); }
-}
-static DWORD SehLoadOrder(void* plugin, int* out) {
-    __try {
-        void* const* vt = *static_cast<void* const* const*>(plugin);
-        *out = reinterpret_cast<FnLoadOrder>(vt[kSlotLoadOrder / sizeof(void*)])(plugin);
-        return 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { *out = 0; return GetExceptionCode(); }
-}
-static DWORD SehNeverRemove(void* plugin, bool* out) {
-    __try {
-        void* const* vt = *static_cast<void* const* const*>(plugin);
-        *out = reinterpret_cast<FnNeverRemove>(vt[kSlotNeverRemove / sizeof(void*)])(plugin);
-        return 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { *out = true; return GetExceptionCode(); }
-}
 static const int kMaxMods = 1024;
 static const int kModIdChars = 128;
 static DWORD SehReadMods(FnGetConfiguration getCfg, FnModCount count, FnModName name, char (*out)[kModIdChars],
@@ -302,6 +221,13 @@ static DWORD SehReadMods(FnGetConfiguration getCfg, FnModCount count, FnModName 
 }
 static DWORD SehCopy(void* dst, const void* src, size_t n) {
     __try { memcpy(dst, src, n); return 0; } __except (EXCEPTION_EXECUTE_HANDLER) { return GetExceptionCode(); }
+}
+
+static DWORD SehCreate(FnCreateGameContext fn, void** out) {
+    __try { *out = fn(); return 0; } __except (EXCEPTION_EXECUTE_HANDLER) { *out = nullptr; return GetExceptionCode(); }
+}
+static DWORD SehDestroyContext(FnDestroyGameContext fn, void* context) {
+    __try { fn(context); return 0; } __except (EXCEPTION_EXECUTE_HANDLER) { return GetExceptionCode(); }
 }
 
 struct HostFacts {
@@ -377,6 +303,8 @@ struct ShellMod {
     std::wstring win64Dir;
     std::wstring modRoot;
     std::vector<std::string> modIds;
+    bool current = false;
+    uint32_t stamp = 0;
 };
 
 static std::vector<std::string> ModInfoIds(const std::wstring& modRoot) {
@@ -404,107 +332,33 @@ static std::vector<std::string> ModInfoIds(const std::wstring& modRoot) {
     return ids;
 }
 
-static void ListDlls(const std::wstring& dir, std::vector<std::wstring>& out) {
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        const size_t n = wcslen(fd.cFileName);
-        if (n < 5 || _wcsicmp(fd.cFileName + n - 4, L".dll") != 0) continue;
-        out.push_back(dir + L"\\" + fd.cFileName);
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
+static uint32_t PeTimeStamp(const std::wstring& path) {
+    std::vector<uint8_t> b;
+    if (!ReadFileBytes(path, b, 64u << 20) || b.size() < 0x200) return 0;
+    const IMAGE_NT_HEADERS64* nt = NtHeaders(b.data());
+    return nt ? nt->FileHeader.TimeDateStamp : 0;
 }
 
-static void Walk(const std::wstring& dir, std::vector<std::wstring>& dlls, std::vector<ShellMod>& shells, int depth) {
-    if (depth > 24) return;
+static void FindShellMods(const std::wstring& root, std::vector<ShellMod>& out) {
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
+    HANDLE h = FindFirstFileExW((root + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
                                 FIND_FIRST_EX_LARGE_FETCH);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
         if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
-        const std::wstring full = dir + L"\\" + fd.cFileName;
-        if (!_wcsicmp(fd.cFileName, L"c6se")) ListDlls(full, dlls);
-        if (!_wcsicmp(fd.cFileName, L"Win64") && IEq(BaseName(dir), L"Binaries") &&
-            IsFile(full + L"\\" + kShellFile) && IsFile(full + L"\\" + kAddrLibFile)) {
-            ShellMod m;
-            m.win64Dir = full;
-            m.modRoot = Parent(dir);
-            m.modIds = ModInfoIds(m.modRoot);
-            shells.push_back(m);
-        }
-        Walk(full, dlls, shells, depth + 1);
+        ShellMod m;
+        m.modRoot = root + L"\\" + fd.cFileName;
+        m.win64Dir = m.modRoot + L"\\Binaries\\Win64";
+        if (!IsFile(m.win64Dir + L"\\" + kAddrLibFile)) continue;
+        m.current = IsFile(m.win64Dir + L"\\" + kShellFile);
+        if (!m.current && !IsFile(m.win64Dir + L"\\" + kOldShellFile)) continue;
+        if (m.current) m.stamp = PeTimeStamp(m.win64Dir + L"\\" + kShellFile);
+        m.modIds = ModInfoIds(m.modRoot);
+        out.push_back(m);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
 }
-
-struct AddrLib {
-    std::vector<uint8_t> data;
-
-    bool FindChild(uint64_t dirOff, const char* name, uint64_t* child) const {
-        const size_t want = strlen(name);
-        for (uint64_t off = dirOff;; off += sizeof(AddrLibRec)) {
-            if (off + sizeof(AddrLibRec) > data.size()) return false;
-            AddrLibRec r;
-            memcpy(&r, data.data() + off, sizeof(r));
-            if (!r.name[0]) return false;
-            if (strnlen(r.name, 16) == want && !memcmp(r.name, name, want)) { *child = r.off; return true; }
-        }
-    }
-    uint64_t OsDirOffset() const {
-        uint64_t v = 0;
-        if (data.size() >= 16) memcpy(&v, data.data() + 8, 8);
-        return v;
-    }
-    bool Valid() const {
-        uint32_t magic = 0;
-        if (data.size() < 0x28) return false;
-        memcpy(&magic, data.data(), 4);
-        return magic == 0x721 && OsDirOffset() >= 0x28 && OsDirOffset() < data.size();
-    }
-
-    uint64_t Lookup(const char* os, const char* platform, const char* version, const char* module, uint32_t id,
-                    std::string* why) const {
-        uint64_t o = OsDirOffset(), p = 0, v = 0, m = 0;
-        if (!FindChild(o, os, &p)) { if (why) *why = std::string("OS not found: ") + os; return 0; }
-        if (!FindChild(p, platform, &v)) { if (why) *why = std::string("platform not found: ") + platform; return 0; }
-        if (!FindChild(v, version, &m)) { if (why) *why = std::string("version not found: ") + version; return 0; }
-        uint64_t arr = 0;
-        if (!FindChild(m, module, &arr)) { if (why) *why = std::string("module not found: ") + module; return 0; }
-        const uint64_t at = arr + 8ull * id;
-        if (at + 8 > data.size()) { if (why) *why = "id beyond the file"; return 0; }
-        uint64_t rva = 0;
-        memcpy(&rva, data.data() + at, 8);
-        if (!rva && why) *why = "id has no address";
-        return rva;
-    }
-    std::vector<AddrLibRec> OsRecords() const {
-
-        std::vector<AddrLibRec> out;
-        uint64_t limit = data.size();
-        for (uint64_t off = OsDirOffset(); off + sizeof(AddrLibRec) <= limit && out.size() < 64; off += sizeof(AddrLibRec)) {
-            AddrLibRec r;
-            memcpy(&r, data.data() + off, sizeof(r));
-            if (!r.name[0]) break;
-            out.push_back(r);
-            if (r.off > off && r.off < limit) limit = r.off;
-        }
-        return out;
-    }
-};
-
-struct Plugin {
-    std::wstring path;
-    HMODULE module = nullptr;
-    void* object = nullptr;
-    FnDestroyPlugin destroy = nullptr;
-    int loadOrder = 0;
-    std::string name;
-    std::string modId;
-};
 
 struct Overlap {
     uintptr_t addr = 0;
@@ -515,20 +369,21 @@ struct Section { uintptr_t addr; size_t size; std::vector<uint8_t> s0; };
 
 struct State {
     bool hosting = false;
-    bool loadAttempted = false;
-    bool pluginsLoaded = false;
-    bool fired5 = false, fired7 = false;
+    bool shellTried = false;
+    bool shellRunning = false;
     HostFacts facts;
     HookImageId exeImage = kHookImageInvalid;
     uintptr_t exeBase = 0;
     size_t exeSize = 0;
     uintptr_t gameCoreBase = 0;
     size_t gameCoreSize = 0;
-    std::wstring addrLibPath;
-    std::wstring ownPath;
+    std::wstring shellPath;
+    HMODULE shell = nullptr;
+    FnCreateGameContext shellCreate = nullptr;
+    FnDestroyGameContext shellDestroy = nullptr;
+    void* vanillaDestroy = nullptr;
+    void* context = nullptr;
     std::vector<std::string> activeMods;
-    std::vector<std::wstring> candidates;
-    std::vector<Plugin> plugins;
     std::vector<Section> snapshot;
     std::vector<std::pair<uintptr_t, uintptr_t>> knownRuns;
     std::vector<Overlap> overlaps;
@@ -537,131 +392,15 @@ struct State {
     FnModName modName = nullptr;
 };
 static State* g_state = nullptr;
-
 static FnCreateGameContext g_origCreate = nullptr;
-static FnStartupGame g_origStartup = nullptr;
-static FnPostInitialize g_origPostInit = nullptr;
 
-alignas(16) static C6SEObject g_c6se;
-static std::wstring g_strAddrLibPath, g_strExePath, g_strPlatformW;
-static std::string g_strPlatform, g_strVersion;
-static std::vector<AddrLibRec> g_osRecords;
-
-static void* __fastcall VDtor(void* self, unsigned) { return self; }
-static void* __fastcall VModuleInfo(C6SEObject* self) { return &self->moduleInfo; }
-static void* __fastcall VEnvironment(C6SEObject* self) { return &self->env; }
-static void* __fastcall VNull(C6SEObject*) { return nullptr; }
-static void* __fastcall VBus(C6SEObject* self) { return &self->bus; }
-static void* const g_c6seVtbl[5] = {
-    reinterpret_cast<void*>(&VDtor), reinterpret_cast<void*>(&VModuleInfo), reinterpret_cast<void*>(&VEnvironment),
-    reinterpret_cast<void*>(&VNull), reinterpret_cast<void*>(&VBus)};
-
-static void SetW(RawWStr& s, const std::wstring& storage) {
-    memset(&s, 0, sizeof(s));
-    s.size = storage.size();
-    if (storage.size() < 8) { wmemcpy(s.u.buf, storage.c_str(), storage.size()); s.cap = 7; }
-    else { s.u.ptr = storage.c_str(); s.cap = storage.size(); }
-}
-static void SetA(RawStr& s, const std::string& storage) {
-    memset(&s, 0, sizeof(s));
-    s.size = storage.size();
-    if (storage.size() < 16) { memcpy(s.u.buf, storage.c_str(), storage.size()); s.cap = 15; }
-    else { s.u.ptr = storage.c_str(); s.cap = storage.size(); }
-}
-
-static void BuildMainObject(const State& st, const AddrLib& lib) {
-    memset(&g_c6se, 0, sizeof(g_c6se));
-    g_c6se.vtbl = g_c6seVtbl;
-    g_strAddrLibPath = st.addrLibPath;
-    g_strPlatform = st.facts.platform;
-    g_strPlatformW = Wide(st.facts.platform);
-    g_strVersion = st.facts.version;
-    g_strExePath = st.facts.exePath;
-    g_osRecords = lib.OsRecords();
-    static const std::string kOs = "Windows";
-    static const std::wstring kOsW = L"Windows";
-    static const std::wstring kEmpty;
-    Environment& env = g_c6se.env;
-    SetW(env.addrLibPath, g_strAddrLibPath);
-    SetA(env.os, kOs);
-    SetA(env.platform, g_strPlatform);
-    SetA(env.version, g_strVersion);
-    memcpy(env.header, lib.data.data(), sizeof(env.header));
-    env.osDir.begin = g_osRecords.data();
-    env.osDir.end = g_osRecords.data() + g_osRecords.size();
-    env.osDir.cap = env.osDir.end;
-    ModuleInfo& mi = g_c6se.moduleInfo;
-    SetW(mi.os, kOsW);
-    SetW(mi.platform, g_strPlatformW);
-    SetW(mi.exePath, g_strExePath);
-    SetW(mi.unused60, kEmpty);
-    mi.exeVersion = st.facts.versionPacked;
-    mi.exeBase = st.exeBase;
-    mi.exeKind = st.facts.exeKind;
-    mi.gameCoreBase = st.gameCoreBase;
-    mi.gameCoreKind = 2;
-    g_c6se.bus.tag = 1;
-}
+static bool g_inShell = false;
+static int g_innerCalls = 0;
+static void* g_innerContext = nullptr;
 
 static bool InModule(const void* p, const void* base, size_t size) {
     const uintptr_t a = reinterpret_cast<uintptr_t>(p), b = reinterpret_cast<uintptr_t>(base);
     return size && a >= b && a < b + size;
-}
-
-static int PurgeModuleFromBus(HMODULE m) {
-    const size_t size = ImageSize(m);
-    int removed = 0;
-    for (int e = 0; e < kEventCount; ++e) {
-        RawVec<BusElem>& v = g_c6se.bus.events[e];
-        if (!v.begin) continue;
-        BusElem* w = v.begin;
-        for (BusElem* r = v.begin; r != v.end; ++r) {
-            if (InModule(reinterpret_cast<const void*>(r->fn), m, size)) { ++removed; continue; }
-            if (w != r) *w = *r;
-            ++w;
-        }
-        v.end = w;
-    }
-    return removed;
-}
-
-static void FreeBusStorage() {
-    HMODULE ucrt = GetModuleHandleW(L"ucrtbase.dll");
-    FnAlignedFree alignedFree = ucrt ? reinterpret_cast<FnAlignedFree>(GetProcAddress(ucrt, "_aligned_free")) : nullptr;
-    int freed = 0, leaked = 0;
-    for (int e = 0; e < kEventCount; ++e) {
-        RawVec<BusElem>& v = g_c6se.bus.events[e];
-        if (v.begin) {
-            void* raw = v.begin;
-            const size_t bytes = reinterpret_cast<uintptr_t>(v.cap) - reinterpret_cast<uintptr_t>(v.begin);
-            bool ok = alignedFree != nullptr;
-            if (ok && bytes >= 0x1000) {
-                void* back = nullptr;
-                memcpy(&back, reinterpret_cast<uint8_t*>(v.begin) - 8, sizeof(back));
-                const uintptr_t gap = reinterpret_cast<uintptr_t>(v.begin) - 8 - reinterpret_cast<uintptr_t>(back);
-                ok = back && reinterpret_cast<uintptr_t>(back) < reinterpret_cast<uintptr_t>(v.begin) && gap <= 0x1f;
-                raw = back;
-            }
-            if (ok) { alignedFree(raw); ++freed; } else { ++leaked; }
-        }
-        v.begin = v.end = v.cap = nullptr;
-    }
-    if (freed || leaked) Log("event bus storage: %d vector(s) freed, %d not freed (no UCRT _aligned_free, or an unexpected block)", freed, leaked);
-}
-
-static void Fire(int e, void* payload) {
-    RawVec<BusElem>& v = g_c6se.bus.events[e];
-    const size_t n = v.begin ? static_cast<size_t>(v.end - v.begin) : 0;
-    Log("event %d: %zu callback(s)", e, n);
-    if (!n) return;
-    const std::vector<BusElem> elems(v.begin, v.end);
-    for (size_t i = 0; i < elems.size(); ++i) {
-        const BusElem& el = elems[i];
-        const DWORD code = SehFire(el.fn, el.ctx, payload);
-        if (code) Log("  event %d #%zu %s priority %d: FAULT 0x%08lx - caught, continuing with the next callback", e, i,
-                      ModuleTag(reinterpret_cast<const void*>(el.fn)).c_str(), el.priority, code);
-        else Log("  event %d #%zu %s priority %d: ok", e, i, ModuleTag(reinterpret_cast<const void*>(el.fn)).c_str(), el.priority);
-    }
 }
 
 struct PristineReader {
@@ -766,7 +505,7 @@ static void TakeSnapshot() {
     Log("code snapshot: %zu executable byte(s) of the GameCore recorded before the c6se plugins run", total);
 }
 
-static void DiffSnapshot(int afterEvent) {
+static void DiffSnapshot(const char* when) {
     State& st = *g_state;
     if (st.snapshot.empty()) return;
     std::vector<std::pair<uintptr_t, uintptr_t>> runs;
@@ -825,15 +564,15 @@ static void DiffSnapshot(int afterEvent) {
         ov.addr = lo;
         ov.before.assign(sec->s0.data() + (lo - sec->addr), sec->s0.data() + (hi - sec->addr));
         if (havePristine) ov.pristine.assign(file.data() + (lo - wlo), file.data() + (hi - wlo));
-        Log("  after event %d: c6se code change at GameCore+0x%llx (%llu byte(s))%s", afterEvent,
+        Log("  %s: c6se code change at GameCore+0x%llx (%llu byte(s))%s", when,
             static_cast<unsigned long long>(r.first - st.gameCoreBase), static_cast<unsigned long long>(r.second - r.first),
             !havePristine ? " - file bytes unavailable, not checked" :
             overlap ? " - OVERLAP: the code there had already been changed before the c6se plugins ran (a Civ6DllLoader "
-                      "hook or patch); the c6se hook sits on top of it; after event 8 the file's original bytes are "
+                      "hook or patch); the c6se hook sits on top of it; after the shell's teardown the file's original bytes are "
                       "written back if the plugin restored the older, already released hook" : "");
         if (overlap) st.overlaps.push_back(std::move(ov));
     }
-    if (fresh) Log("after event %d: %d new c6se code change(s), %zu overlap(s) so far", afterEvent, fresh, st.overlaps.size());
+    if (fresh) Log("%s: %d new c6se code change(s), %zu overlap(s) so far", when, fresh, st.overlaps.size());
 }
 
 static void ReleaseSnapshot() {
@@ -869,20 +608,13 @@ static void RepairOverlaps() {
 
 static bool SamePath(const std::wstring& a, const std::wstring& b) { return Lower(FullPath(a)) == Lower(FullPath(b)); }
 
-static std::string Printable(const char* s, size_t cap) {
-    const size_t n = strnlen(s, cap);
-    if (n == 0 || n == cap) return std::string();
-    for (size_t i = 0; i < n; ++i) if (static_cast<unsigned char>(s[i]) < 0x20 || static_cast<unsigned char>(s[i]) > 0x7e) return std::string();
-    return std::string(s, n);
-}
-
 static bool IsActive(const std::string& id) {
     for (const auto& m : g_state->activeMods) if (!_stricmp(m.c_str(), id.c_str())) return true;
     return false;
 }
 
-static std::vector<std::string> OwnerModIds(const std::wstring& dll, std::string& why) {
-    const std::wstring c6seDir = Parent(dll), win64 = Parent(c6seDir), binaries = Parent(win64);
+static std::vector<std::string> OwnerModIds(const std::wstring& c6seDir, std::string& why) {
+    const std::wstring win64 = Parent(c6seDir), binaries = Parent(win64);
     if (!IEq(BaseName(c6seDir), L"c6se") || !IEq(BaseName(win64), L"Win64") || !IEq(BaseName(binaries), L"Binaries")) {
         why = "not under <mod>\\Binaries\\Win64\\c6se";
         return {};
@@ -898,186 +630,228 @@ static std::string JoinIds(const std::vector<std::string>& ids) {
     return s;
 }
 
-static std::string OwnerModNote(const std::vector<std::string>& ids) {
-    std::string s = "mod";
-    for (const auto& id : ids) s += " " + id + (IsActive(id) ? " (active)" : " (not active)");
-    return s;
+static std::mutex g_findLock;
+static std::map<HANDLE, bool> g_findHide;
+static int g_c6seFolders = 0, g_hiddenDlls = 0;
+
+static bool IsDllName(const wchar_t* name) {
+    const size_t n = wcslen(name);
+    return n >= 5 && !_wcsicmp(name + n - 4, L".dll");
 }
 
-static bool ProbeCandidate(const std::wstring& path, PluginInfo& info, std::string& why) {
-    memset(&info, 0, sizeof(info));
-    HMODULE h = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_AS_IMAGE_RESOURCE);
-    if (!h) { why = "not loadable as an image (error " + std::to_string(GetLastError()) + ")"; return false; }
-    const uint8_t* base = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(h) & ~static_cast<uintptr_t>(3));
-    bool ok = false;
+static bool HideDllsFor(const std::wstring& pattern) {
+    if (!g_state) return false;
+    const std::wstring dir = FullPath(Parent(pattern));
+    if (!IEq(BaseName(dir), L"c6se")) return false;
+    ++g_c6seFolders;
+    std::string why;
+    const std::vector<std::string> owner = OwnerModIds(dir, why);
+    if (owner.empty()) { Log("c6se folder %s: owning mod unknown (%s); its DLLs are hidden from the shell", U8(dir).c_str(), why.c_str()); return true; }
+    for (const auto& id : owner)
+        if (IsActive(id)) { Log("c6se folder %s: mod %s active; left to the shell", U8(dir).c_str(), id.c_str()); return false; }
+    Log("c6se folder %s: mod %s not active in this game; its DLLs are hidden from the shell", U8(dir).c_str(), JoinIds(owner).c_str());
+    return true;
+}
+
+static BOOL WINAPI Filter_FindNextFileW(HANDLE h, LPWIN32_FIND_DATAW fd) {
+    bool hide = false;
+    {
+        std::lock_guard<std::mutex> lock(g_findLock);
+        const auto it = g_findHide.find(h);
+        hide = it != g_findHide.end() && it->second;
+    }
+    for (;;) {
+        if (!FindNextFileW(h, fd)) return FALSE;
+        if (!hide || (fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !IsDllName(fd->cFileName)) return TRUE;
+        ++g_hiddenDlls;
+    }
+}
+
+static HANDLE FilterFirst(HANDLE h, const wchar_t* pattern, LPWIN32_FIND_DATAW fd) {
+    if (h == INVALID_HANDLE_VALUE || !pattern) return h;
+    const DWORD err = GetLastError();
+    const bool hide = HideDllsFor(pattern);
+    {
+        std::lock_guard<std::mutex> lock(g_findLock);
+        g_findHide[h] = hide;
+    }
+    if (hide && !(fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && IsDllName(fd->cFileName)) {
+        ++g_hiddenDlls;
+        if (!Filter_FindNextFileW(h, fd)) {
+            FindClose(h);
+            SetLastError(ERROR_FILE_NOT_FOUND);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+    SetLastError(err);
+    return h;
+}
+static HANDLE WINAPI Filter_FindFirstFileW(LPCWSTR pattern, LPWIN32_FIND_DATAW fd) {
+    return FilterFirst(FindFirstFileW(pattern, fd), pattern, fd);
+}
+static HANDLE WINAPI Filter_FindFirstFileExW(LPCWSTR pattern, FINDEX_INFO_LEVELS level, LPVOID data, FINDEX_SEARCH_OPS op,
+                                             LPVOID filter, DWORD flags) {
+    return FilterFirst(FindFirstFileExW(pattern, level, data, op, filter, flags), pattern, static_cast<LPWIN32_FIND_DATAW>(data));
+}
+
+struct ImportSwap { const char* name; void* to; void** slot; void* from; };
+static ImportSwap g_swaps[] = {
+    {"FindFirstFileW", reinterpret_cast<void*>(&Filter_FindFirstFileW), nullptr, nullptr},
+    {"FindFirstFileExW", reinterpret_cast<void*>(&Filter_FindFirstFileExW), nullptr, nullptr},
+    {"FindNextFileW", reinterpret_cast<void*>(&Filter_FindNextFileW), nullptr, nullptr},
+};
+
+static bool WriteSlot(void** slot, void* value) {
+    DWORD old = 0, tmp = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) return false;
+    *slot = value;
+    VirtualProtect(slot, sizeof(void*), old, &tmp);
+    return true;
+}
+
+static void** FindImportSlot(HMODULE m, const char* name) {
+    uint8_t* base = reinterpret_cast<uint8_t*>(m);
     const IMAGE_NT_HEADERS64* nt = NtHeaders(base);
-    if (!nt || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) why = "not an x64 PE image";
-    else if (ExportRva(base, "Civ6PluginKind")) why = "a Civ6DllLoader plugin (exports Civ6PluginKind), not a c6se plugin";
-    else {
-        const uint32_t rva = ExportRva(base, "C6SEPlugin_Info");
-        const uint32_t size = nt->OptionalHeader.SizeOfImage;
-        if (!rva || rva + 4 > size) why = "no C6SEPlugin_Info export - not a c6se plugin";
-        else {
-            memcpy(&info, base + rva, std::min<size_t>(sizeof(info), size - rva));
-            if (info.dataVersion != 1) why = "C6SEPlugin_Info.dataVersion is " + std::to_string(info.dataVersion) + ", not 1";
-            else ok = true;
+    if (!nt) return nullptr;
+    const IMAGE_DATA_DIRECTORY& d = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!d.VirtualAddress) return nullptr;
+    for (const IMAGE_IMPORT_DESCRIPTOR* imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + d.VirtualAddress); imp->Name; ++imp) {
+        if (!imp->OriginalFirstThunk) continue;
+        const IMAGE_THUNK_DATA64* names = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + imp->OriginalFirstThunk);
+        IMAGE_THUNK_DATA64* slots = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->FirstThunk);
+        for (size_t i = 0; names[i].u1.AddressOfData; ++i) {
+            if (IMAGE_SNAP_BY_ORDINAL64(names[i].u1.Ordinal)) continue;
+            const IMAGE_IMPORT_BY_NAME* n = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + names[i].u1.AddressOfData);
+            if (!strcmp(reinterpret_cast<const char*>(n->Name), name)) return reinterpret_cast<void**>(&slots[i].u1.Function);
         }
     }
-    FreeLibrary(h);
-    return ok;
+    return nullptr;
 }
 
-static void LoadPlugins() {
-    State& st = *g_state;
-    Log("loading c6se plugins: %zu candidate(s)", st.candidates.size());
-    for (const std::wstring& path : st.candidates) {
-        const std::string p8 = U8(path);
-        if (!st.ownPath.empty() && SamePath(path, st.ownPath)) { Log("skip %s: this is the bridge itself", p8.c_str()); continue; }
-
-        std::string why;
-        const std::vector<std::string> owner = OwnerModIds(path, why);
-        if (owner.empty()) { Log("skip %s: owning mod unknown (%s); not loaded", p8.c_str(), why.c_str()); continue; }
-        bool ownerActive = false;
-        for (const auto& id : owner) ownerActive = ownerActive || IsActive(id);
-        if (!ownerActive) { Log("skip %s: mod %s not active in this game", p8.c_str(), JoinIds(owner).c_str()); continue; }
-        PluginInfo info;
-        if (!ProbeCandidate(path, info, why)) { Log("reject %s: %s", p8.c_str(), why.c_str()); continue; }
-        HMODULE m = LoadLibraryW(path.c_str());
-        if (!m) { Log("reject %s: LoadLibrary failed (error %lu)", p8.c_str(), GetLastError()); continue; }
-        bool dup = false;
-        for (const Plugin& q : st.plugins) dup = dup || q.module == m;
-        if (dup) { FreeLibrary(m); Log("skip %s: same module already hosted", p8.c_str()); continue; }
-        FnGetPlugin get = reinterpret_cast<FnGetPlugin>(GetProcAddress(m, "GetPlugin"));
-        FnDestroyPlugin destroy = reinterpret_cast<FnDestroyPlugin>(GetProcAddress(m, "DestroyPlugin"));
-        if (!get || !destroy) {
-            FreeLibrary(m);
-            Log("reject %s: export %s missing", p8.c_str(), !get ? "GetPlugin" : "DestroyPlugin");
-            continue;
-        }
-        void* obj = nullptr;
-        const DWORD code = SehGetPlugin(get, &g_c6se, &obj);
-        if (code) {
-            const int purged = PurgeModuleFromBus(m);
-            Log("reject %s: GetPlugin FAULT 0x%08lx; %d bus callback(s) removed; module kept mapped (it may have hooked)",
-                p8.c_str(), code, purged);
-            continue;
-        }
-        if (!obj) {
-            const int purged = PurgeModuleFromBus(m);
-            FreeLibrary(m);
-            Log("decline %s: GetPlugin returned null; unloaded (%d bus callback(s) removed first)", p8.c_str(), purged);
-            continue;
-        }
-        Plugin pl;
-        pl.path = path;
-        pl.module = m;
-        pl.object = obj;
-        pl.destroy = destroy;
-        pl.name = Printable(info.name, sizeof(info.name));
-        pl.modId = Printable(info.pluginModId, sizeof(info.pluginModId));
-        st.plugins.push_back(pl);
-        Log("accept %s: name '%s', pluginModId '%s'%s; %s", p8.c_str(), pl.name.empty() ? "(none)" : pl.name.c_str(),
-            pl.modId.empty() ? "(none)" : pl.modId.c_str(),
-            pl.modId.empty() ? "" : (IsActive(pl.modId) ? " (active in this game)" : " (not active in this game)"),
-            OwnerModNote(owner).c_str());
+static void RemoveFilter() {
+    for (ImportSwap& s : g_swaps) {
+        if (s.slot) WriteSlot(s.slot, s.from);
+        s.slot = nullptr;
     }
-    for (Plugin& pl : st.plugins) {
-        const DWORD code = SehLoadOrder(pl.object, &pl.loadOrder);
-        if (code) Log("GetPluginLoadOrder of %s: FAULT 0x%08lx, using 0", U8(BaseName(pl.path)).c_str(), code);
-    }
-    std::stable_sort(st.plugins.begin(), st.plugins.end(), [](const Plugin& a, const Plugin& b) { return a.loadOrder < b.loadOrder; });
-    for (size_t i = 0; i < st.plugins.size(); ++i)
-        Log("plugin #%zu: %s (load order %d)", i, U8(BaseName(st.plugins[i].path)).c_str(), st.plugins[i].loadOrder);
-    st.pluginsLoaded = true;
+    std::lock_guard<std::mutex> lock(g_findLock);
+    g_findHide.clear();
 }
 
-static void UnloadPlugins() {
-    State& st = *g_state;
-    for (size_t k = st.plugins.size(); k-- > 0;) {
-        Plugin& pl = st.plugins[k];
-        const std::string n8 = U8(BaseName(pl.path));
-        bool never = false;
-        DWORD code = SehNeverRemove(pl.object, &never);
-        if (code) Log("NeverRemove of %s: FAULT 0x%08lx - keeping it mapped", n8.c_str(), code);
-        const DWORD dcode = SehDestroy(pl.destroy, pl.object);
-        if (dcode) { Log("DestroyPlugin of %s: FAULT 0x%08lx - keeping it mapped", n8.c_str(), dcode); never = true; }
-        const int purged = PurgeModuleFromBus(pl.module);
-        if (never) {
-            Log("unload %s: DestroyPlugin called; kept mapped (NeverRemove)%s", n8.c_str(), purged ? ", its bus callbacks removed" : "");
-        } else {
-            FreeLibrary(pl.module);
-            Log("unload %s: DestroyPlugin called; FreeLibrary%s", n8.c_str(), purged ? " (its bus callbacks removed first)" : "");
-        }
+static bool InstallFilter(HMODULE shell) {
+    int first = 0;
+    bool next = false, ok = true;
+    for (ImportSwap& s : g_swaps) {
+        void** slot = FindImportSlot(shell, s.name);
+        if (!slot) continue;
+        s.from = *slot;
+        if (!WriteSlot(slot, s.to)) { ok = false; break; }
+        s.slot = slot;
+        if (!strcmp(s.name, "FindNextFileW")) next = true; else ++first;
     }
-    st.plugins.clear();
-    st.pluginsLoaded = false;
+    if (ok && next && first) return true;
+    RemoveFilter();
+    return false;
+}
+
+static void DropShell() {
+    State& st = *g_state;
+    if (!st.shell) return;
+    RemoveFilter();
+    FreeLibrary(st.shell);
+    st.shell = nullptr;
+}
+
+static bool LoadShell() {
+    State& st = *g_state;
+    if (GetModuleHandleW(kShellFile)) Log("note: a %s is already in this process", U8(kShellFile).c_str());
+    st.shell = LoadLibraryExW(st.shellPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!st.shell) { Log("LoadLibrary of the shell failed (error %lu): %s", GetLastError(), U8(st.shellPath).c_str()); return false; }
+    st.shellCreate = reinterpret_cast<FnCreateGameContext>(GetProcAddress(st.shell, "DllCreateGameContext"));
+    st.shellDestroy = reinterpret_cast<FnDestroyGameContext>(GetProcAddress(st.shell, "DllDestroyGameContext"));
+    const size_t size = ImageSize(st.shell);
+
+    if (!InModule(reinterpret_cast<const void*>(st.shellCreate), st.shell, size) ||
+        !InModule(reinterpret_cast<const void*>(st.shellDestroy), st.shell, size)) {
+        Log("the shell does not export its own DllCreateGameContext / DllDestroyGameContext");
+        DropShell();
+        return false;
+    }
+    if (!InstallFilter(st.shell)) { Log("the shell's file listing imports were not found; not running it"); DropShell(); return false; }
+    Log("shell loaded at %p: %s", static_cast<void*>(st.shell), U8(st.shellPath).c_str());
+    return true;
 }
 
 static bool ReadActiveMods(std::string& why);
 
 static void* __cdecl Detour_DllCreateGameContext() {
+    if (g_inShell) {
+        ++g_innerCalls;
+        DiffSnapshot("before the vanilla DllCreateGameContext");
+        g_innerContext = g_origCreate();
+        return g_innerContext;
+    }
     if (!g_state || !g_state->hosting) return g_origCreate();
     State& st = *g_state;
-    unsigned char payload = 0;
-    if (!st.loadAttempted) {
-        st.loadAttempted = true;
+    if (!st.shellTried) {
+        st.shellTried = true;
         Log("DllCreateGameContext: first call");
         std::string why;
-        if (!ReadActiveMods(why)) {
-            Log("active mod list unreadable now (%s) - not hosting this game", why.c_str());
-            st.hosting = false;
-            return g_origCreate();
-        }
-        if (IsActive(kCommunityExtensionId)) {
-            Log("Community Extension (%s) is active - not hosting this game", kCommunityExtensionId);
-            st.hosting = false;
-            return g_origCreate();
-        }
-        TakeSnapshot();
-        LoadPlugins();
-        DiffSnapshot(-1);
-        Fire(0, &payload);
-        DiffSnapshot(0);
-        Fire(1, &payload);
-        DiffSnapshot(1);
+        if (!ReadActiveMods(why)) Log("active mod list unreadable now (%s) - not running the shell", why.c_str());
+        else if (IsActive(kCommunityExtensionId)) Log("Community Extension is active - not running the shell");
+        else if (LoadShell()) TakeSnapshot();
     }
-    Fire(2, &payload);
-    DiffSnapshot(2);
-    void* ctx = g_origCreate();
-    Log("DllCreateGameContext: real function returned %p", ctx);
-    Fire(3, &payload);
-    DiffSnapshot(3);
+    if (!st.shell) return g_origCreate();
+
+    g_inShell = true;
+    g_innerCalls = 0;
+    g_innerContext = nullptr;
+    void* ctx = nullptr;
+    const DWORD code = SehCreate(st.shellCreate, &ctx);
+    g_inShell = false;
+    Log("shell DllCreateGameContext: %s 0x%08lx, returned %p; it called the vanilla function %d time(s) (%p); c6se folders listed %d, DLLs hidden %d",
+        code ? "FAULT" : "ok", code, ctx, g_innerCalls, g_innerContext, g_c6seFolders, g_hiddenDlls);
+    DiffSnapshot("after DllCreateGameContext");
+    ReleaseSnapshot();
+    if (code) {
+
+        Log("the shell failed; c6se mods do not work in this game, the game goes on without them (shell kept mapped)");
+        RemoveFilter();
+        st.shell = nullptr;
+        st.shellRunning = false;
+        return g_innerCalls ? g_innerContext : g_origCreate();
+    }
+    if (!g_innerCalls) Log("WARNING: the shell did not call the vanilla DllCreateGameContext of this GameCore");
+    st.shellRunning = true;
+    if (!ctx) ctx = g_innerCalls ? g_innerContext : g_origCreate();
+    st.context = ctx;
     return ctx;
 }
 
-static void MaybeReleaseSnapshot() {
-    if (g_state->fired5 && g_state->fired7) ReleaseSnapshot();
-}
+static void TearDownShell() {
+    State& st = *g_state;
+    uint8_t* target = static_cast<uint8_t*>(st.vanillaDestroy);
+    const uint8_t kRet = 0xC3;
+    const uint8_t saved = *target;
+    DWORD old = 0, tmp = 0;
+    if (!VirtualProtect(target, 1, PAGE_EXECUTE_READWRITE, &old)) {
 
-static void __fastcall Detour_StartupGame(void* self) {
-    if (!g_state || !g_state->hosting) { g_origStartup(self); return; }
-    PayloadStartupGame before{self};
-    Fire(4, &before);
-    DiffSnapshot(4);
-    g_origStartup(self);
-    PayloadStartupGame after{self};
-    Fire(5, &after);
-    DiffSnapshot(5);
-    g_state->fired5 = true;
-    MaybeReleaseSnapshot();
-}
-
-static void __fastcall Detour_PostInitialize(void* self, bool flag) {
-    if (!g_state || !g_state->hosting) { g_origPostInit(self, flag); return; }
-    PayloadPostInitialize before{self, flag};
-    Fire(6, &before);
-    DiffSnapshot(6);
-    g_origPostInit(self, flag);
-    PayloadPostInitialize after{self, flag};
-    Fire(7, &after);
-    DiffSnapshot(7);
-    g_state->fired7 = true;
-    MaybeReleaseSnapshot();
+        Log("vanilla DllDestroyGameContext not writable (error %lu); shell teardown skipped, shell kept mapped", GetLastError());
+        RemoveFilter();
+        st.shell = nullptr;
+        return;
+    }
+    *target = kRet;
+    FlushInstructionCache(GetCurrentProcess(), target, 1);
+    const DWORD code = SehDestroyContext(st.shellDestroy, st.context);
+    if (*target == kRet) *target = saved;
+    else Log("WARNING: DllDestroyGameContext was rewritten during the shell's teardown; left as it is now");
+    VirtualProtect(target, 1, old, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), target, 1);
+    Log("shell DllDestroyGameContext: %s 0x%08lx", code ? "FAULT" : "ok", code);
+    RepairOverlaps();
+    if (code) { Log("shell kept mapped"); RemoveFilter(); st.shell = nullptr; return; }
+    DropShell();
+    Log(GetModuleHandleW(kShellFile) ? "shell released, but something still keeps it in the process" : "shell released");
 }
 
 static bool ResolveExeHelpers(std::string& why) {
@@ -1085,7 +859,7 @@ static bool ResolveExeHelpers(std::string& why) {
     const ExeHelperSet& set = st.facts.exeKind == 1 ? kExeDx12 : kExeDx11;
     void* fn[3];
     for (int i = 0; i < 3; ++i) fn[i] = reinterpret_cast<void*>(st.exeBase + set.rva[i]);
-    Log("exe active-mod functions taken at the built-in %s RVAs 0x%llx / 0x%llx / 0x%llx (code and AddrLib checked next)",
+    Log("exe active-mod functions taken at the built-in %s RVAs 0x%llx / 0x%llx / 0x%llx (code checked next)",
         st.facts.exeKind == 1 ? "DX12" : "DX11", static_cast<unsigned long long>(set.rva[0]),
         static_cast<unsigned long long>(set.rva[1]), static_cast<unsigned long long>(set.rva[2]));
     if (st.exeSize < set.rva[2] + 0x40) { why = "exe image smaller than expected"; return false; }
@@ -1118,26 +892,14 @@ static int Refuse(const char* fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(b, sizeof(b), fmt, ap);
     va_end(ap);
-    Log("NOT hosting c6se plugins - %s", b);
+    Log("NOT running the c6se shell - %s", b);
     return 0;
-}
-
-static std::wstring OwnModulePath() {
-    if (g_test) return g_test->ownPath;
-    HMODULE self = nullptr;
-    wchar_t buf[2048];
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(&OwnModulePath), &self))
-        return std::wstring();
-    const DWORD n = GetModuleFileNameW(self, buf, 2048);
-    return (n && n < 2048) ? std::wstring(buf, n) : std::wstring();
 }
 
 static int Load(HookContext* ctx) {
     if (!HookContext_IsCompatible(ctx)) return 0;
     g_api = HookAPI_Resolve(ctx);
-    if (!HookAPI_RequireAll(g_api, &HookAPI::Log, &HookAPI::InstallHook, &HookAPI::ResolveByRva,
-                            &HookAPI::IsImageLoaded, &HookAPI::GetImageInfo))
+    if (!HookAPI_RequireAll(g_api, &HookAPI::Log, &HookAPI::InstallHook, &HookAPI::IsImageLoaded, &HookAPI::GetImageInfo))
         return 0;
     delete g_state;
     g_state = new State();
@@ -1146,8 +908,6 @@ static int Load(HookContext* ctx) {
     Log("===== %s %s: OnLoad =====", kPlugin, kVersion);
 
     if (!g_api->IsImageLoaded(kHookImageGameCoreXP2)) return Refuse("the loaded GameCore is not Gathering Storm (XP2)");
-
-    if (!g_test && GetModuleHandleW(kShellFile)) return Refuse("the c6se shell (%s) is loaded in this process", U8(kShellFile).c_str());
     HookImageInfo gc{};
     gc.structSize = sizeof(gc);
     if (!g_api->GetImageInfo(kHookImageGameCoreXP2, &gc) || !gc.base || !gc.imageSize) return Refuse("no GameCore XP2 image info");
@@ -1182,87 +942,48 @@ static int Load(HookContext* ctx) {
         return Refuse("the Community Extension (%s) is active; the c6se shell would hand the game to its GameCore, which "
                       "Civ6DllLoader does not load", kCommunityExtensionId);
 
-    st.ownPath = OwnModulePath();
-    const std::vector<std::wstring> roots = CollectRoots(st.facts);
-    std::vector<std::wstring> dlls;
     std::vector<ShellMod> shells;
     std::vector<std::wstring> seenRoots;
-    for (const auto& r : roots) {
-        bool dupRoot = false;
-        for (const auto& s : seenRoots) dupRoot = dupRoot || SamePath(s, r);
-        if (dupRoot) { Log("root %s: same folder as an earlier root, skipped", U8(r).c_str()); continue; }
-        seenRoots.push_back(r);
-        if (!IsDir(r)) { Log("root %s: missing", U8(r).c_str()); continue; }
-        const size_t before = dlls.size();
-        Walk(r, dlls, shells, 0);
-        Log("root %s: %zu DLL(s) in c6se folders", U8(r).c_str(), dlls.size() - before);
-    }
-    for (const auto& d : dlls) {
+    for (const auto& r : CollectRoots(st.facts)) {
         bool dup = false;
-        for (const auto& c : st.candidates) dup = dup || SamePath(c, d);
-        if (dup) { Log("candidate %s: listed twice, kept once", U8(d).c_str()); continue; }
-        st.candidates.push_back(d);
+        for (const auto& s : seenRoots) dup = dup || SamePath(s, r);
+        if (dup) continue;
+        seenRoots.push_back(r);
+        const size_t before = shells.size();
+        if (IsDir(r)) FindShellMods(r, shells);
+        Log("root %s: %s, %zu c6se shell(s)", U8(r).c_str(), IsDir(r) ? "ok" : "missing", shells.size() - before);
     }
 
     const ShellMod* chosen = nullptr;
+    bool oldOnly = false;
     for (const auto& s : shells) {
-        std::string ids;
         bool active = false;
-        for (const auto& id : s.modIds) { ids += " " + id; active = active || IsActive(id); }
-        Log("shell mod %s:%s%s", U8(s.modRoot).c_str(), ids.empty() ? " (no .modinfo id)" : ids.c_str(), active ? " - active" : " - not active");
-        if (active && !chosen) chosen = &s;
+        for (const auto& id : s.modIds) active = active || IsActive(id);
+        Log("shell mod %s: %s - %s, %s", U8(s.modRoot).c_str(), s.modIds.empty() ? "(no .modinfo id)" : JoinIds(s.modIds).c_str(),
+            active ? "active" : "not active", s.current ? "new c6se" : "old c6se (before 2026-12-31)");
+        if (!active) continue;
+        if (!s.current) { oldOnly = true; continue; }
+        if (!chosen || s.stamp > chosen->stamp) chosen = &s;
     }
     if (!chosen)
-        return Refuse("no active mod ships the c6se shell (%s with %s); the real shell would not run in this game either",
-                      U8(kShellFile).c_str(), U8(kAddrLibFile).c_str());
-    st.addrLibPath = chosen->win64Dir + L"\\" + kAddrLibFile;
-    AddrLib lib;
-    if (!ReadFileBytes(st.addrLibPath, lib.data, 256u << 20) || !lib.Valid())
-        return Refuse("%s is unreadable or not an AddrLib file", U8(st.addrLibPath).c_str());
-    Log("AddrLib: %s (%zu bytes, SHA-256 %s)", U8(st.addrLibPath).c_str(), lib.data.size(), Sha256Hex(lib.data).c_str());
+        return Refuse(oldOnly ? "the active c6se mod still has the old c6se shell (%s); this version needs the new one (%s): update that mod"
+                              : "no active mod ships the c6se shell (old %s, new %s)", U8(kOldShellFile).c_str(), U8(kShellFile).c_str());
+    st.shellPath = chosen->win64Dir + L"\\" + kShellFile;
+    std::vector<uint8_t> bytes;
+    if (!ReadFileBytes(st.shellPath, bytes, 64u << 20)) return Refuse("%s is unreadable", U8(st.shellPath).c_str());
+    Log("shell: %s (%zu bytes, SHA-256 %s)", U8(st.shellPath).c_str(), bytes.size(), Sha256Hex(bytes).c_str());
 
-    const char* os = "Windows";
-    const char* plat = st.facts.platform.c_str();
-    const char* ver = st.facts.version.c_str();
-    const char* exeMod = st.facts.exeKind == 1 ? "DX12" : "DX11";
-    const ExeHelperSet& set = st.facts.exeKind == 1 ? kExeDx12 : kExeDx11;
-    const void* helpers[3] = {reinterpret_cast<const void*>(st.getCfg), reinterpret_cast<const void*>(st.modCount),
-                              reinterpret_cast<const void*>(st.modName)};
-    for (int i = 0; i < 3; ++i) {
-        const uint64_t rva = lib.Lookup(os, plat, ver, exeMod, set.addrLibId[i], &why);
-        if (!rva) return Refuse("AddrLib has no %s/%s/%s/%s id 0x%x (%s); c6se plugins could not resolve their addresses",
-                                os, plat, ver, exeMod, set.addrLibId[i], why.c_str());
-        if (st.exeBase + rva != reinterpret_cast<uintptr_t>(helpers[i]))
-            return Refuse("AddrLib %s id 0x%x = rva 0x%llx, but the byte-checked exe function is at rva 0x%llx", exeMod, set.addrLibId[i],
-                          static_cast<unsigned long long>(rva),
-                          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(helpers[i]) - st.exeBase));
-    }
-    struct GcTarget { const char* name; uint32_t id; uintptr_t rva; void* addr; };
-    GcTarget targets[2] = {{"Context::Instance::StartupGame", kIdStartupGame, kRvaStartupGame, nullptr},
-                           {"Context::Instance::PostInitialize", kIdPostInitialize, kRvaPostInitialize, nullptr}};
-    for (GcTarget& t : targets) {
-        const uint64_t rva = lib.Lookup(os, plat, ver, "XP2", t.id, &why);
-        if (!rva) return Refuse("AddrLib has no XP2 id 0x%x (%s) (%s)", t.id, t.name, why.c_str());
-        void* viaLoader = g_api->ResolveByRva(kHookImageGameCoreXP2, t.rva);
-        if (!viaLoader || reinterpret_cast<uintptr_t>(viaLoader) != st.gameCoreBase + rva)
-            return Refuse("%s: AddrLib gives GameCore+0x%llx, the loader gives %p", t.name, static_cast<unsigned long long>(rva), viaLoader);
-        t.addr = viaLoader;
-    }
-    void* create = reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(st.gameCoreBase), "DllCreateGameContext"));
-    if (!create || !InModule(create, reinterpret_cast<void*>(st.gameCoreBase), st.gameCoreSize))
-        return Refuse("the GameCore has no DllCreateGameContext export");
-
-    BuildMainObject(st, lib);
-
-    if (!g_api->InstallHook(targets[0].addr, reinterpret_cast<void*>(&Detour_StartupGame), reinterpret_cast<void**>(&g_origStartup)) || !g_origStartup)
-        return Refuse("InstallHook failed on %s", targets[0].name);
-    if (!g_api->InstallHook(targets[1].addr, reinterpret_cast<void*>(&Detour_PostInitialize), reinterpret_cast<void**>(&g_origPostInit)) || !g_origPostInit)
-        return Refuse("InstallHook failed on %s", targets[1].name);
+    const HMODULE gcm = reinterpret_cast<HMODULE>(st.gameCoreBase);
+    void* create = reinterpret_cast<void*>(GetProcAddress(gcm, "DllCreateGameContext"));
+    st.vanillaDestroy = reinterpret_cast<void*>(GetProcAddress(gcm, "DllDestroyGameContext"));
+    if (!InModule(create, gcm, st.gameCoreSize) || !InModule(st.vanillaDestroy, gcm, st.gameCoreSize))
+        return Refuse("the GameCore lacks DllCreateGameContext / DllDestroyGameContext");
+    g_inShell = false;
+    g_c6seFolders = g_hiddenDlls = 0;
     if (!g_api->InstallHook(create, reinterpret_cast<void*>(&Detour_DllCreateGameContext), reinterpret_cast<void**>(&g_origCreate)) || !g_origCreate)
         return Refuse("InstallHook failed on DllCreateGameContext");
     st.hosting = true;
-    Log("hosting: %zu c6se candidate DLL(s); they are loaded when the game calls DllCreateGameContext; hooks on "
-        "DllCreateGameContext %p, StartupGame %p, PostInitialize %p", st.candidates.size(), create, targets[0].addr, targets[1].addr);
+    Log("ready: the shell is loaded when the game calls DllCreateGameContext (%p)", create);
     return 1;
 }
 
@@ -1270,17 +991,9 @@ static void Unload() {
     if (!g_state) { CloseLog(); return; }
     State& st = *g_state;
     Log("OnUnload (inside the exe's UnloadDLL, before it calls DllDestroyGameContext)");
-    if (st.pluginsLoaded) {
-        unsigned char payload = 0;
-        Fire(8, &payload);
-        ReleaseSnapshot();
-        RepairOverlaps();
-        Fire(9, &payload);
-        UnloadPlugins();
-        FreeBusStorage();
-    } else {
-        Log("no c6se plugin was loaded in this game");
-    }
+    ReleaseSnapshot();
+    if (st.shell && st.shellRunning) TearDownShell();
+    else { RepairOverlaps(); Log("the c6se shell did not run in this game"); }
     st.hosting = false;
     Log("===== %s %s: done =====", kPlugin, kVersion);
     delete g_state;

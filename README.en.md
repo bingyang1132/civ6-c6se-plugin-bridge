@@ -4,27 +4,27 @@
 
 A *Civilization VI: Gathering Storm* mod that lets mods using the c6se plugin shell (for example PhantomJ_M's [Workable 4th Ring](https://steamcommunity.com/sharedfiles/filedetails/?id=3220078106) and [Policy Obsolescence Tweaks](https://steamcommunity.com/sharedfiles/filedetails/?id=3673097433)) work in the same game as [Civ6DllLoader](https://github.com/sociometry/Civ6DllLoader) mods. It is itself a Civ6DllLoader GameCore plugin; the loader is included.
 
-Version 0.2.0. Steam Workshop: <https://steamcommunity.com/sharedfiles/filedetails/?id=3858593430>
+Version 0.3.0. Steam Workshop: <https://steamcommunity.com/sharedfiles/filedetails/?id=3858593430>
 
 ## Why it is needed
 
 - c6se mods carry the c6se plugin shell. The game loads the shell as the Gathering Storm GameCore, and the shell then loads the plugins in the `Binaries\Win64\c6se\` folder of each mod.
 - As soon as any Civ6DllLoader GameCore plugin is enabled, Civ6DllLoader takes over loading the GameCore and the shell is no longer loaded. The c6se mods then silently do nothing, and the game gives no hint.
-- This mod implements the c6se plugin interface; the plugins of the c6se mods run unchanged, byte for byte. Inside Civ6DllLoader, this mod loads those plugins in place of the shell and notifies them at the same moments as the shell does (GameCore created, game start, initialisation finished, back to the main menu).
+- This mod starts the shell that comes with the c6se mods; their plugins run unchanged, byte for byte. Inside Civ6DllLoader, the shell loads and manages those plugins as usual.
 
 ## What you get
 
-- c6se mods such as Workable 4th Ring and Policy Obsolescence Tweaks work in the same game as Civ6DllLoader mods (for example [Civ6 Performance - Optional Plugins](https://steamcommunity.com/sharedfiles/filedetails/?id=3856548507) and [Block AI Diplomacy Pop-ups](https://steamcommunity.com/sharedfiles/filedetails/?id=3858000134)).
+- c6se mods such as Workable 4th Ring and Policy Obsolescence Tweaks work in the same game as Civ6DllLoader mods (for example [Civ6 Performance (Full)](https://steamcommunity.com/sharedfiles/filedetails/?id=3856548507) and [Block AI Diplomacy Pop-ups](https://steamcommunity.com/sharedfiles/filedetails/?id=3858000134)).
 - Only the c6se plugins of mods enabled in the current game are loaded; a mod you subscribed to but did not enable is not loaded. A plugin must sit in the `Binaries\Win64\c6se\` folder of its own mod, and that mod folder must hold a `.modinfo` with an id; a plugin whose mod cannot be told is not loaded either, and the log says so.
 - It uses the c6se mod files you subscribed to. This mod ships no file of any c6se mod.
 - The plugins are unloaded when you go back to the main menu and loaded again for the next game.
-- Tested in game with Workable 4th Ring and Policy Obsolescence Tweaks, with other Civ6DllLoader plugins enabled in the same game.
+- Supports c6se mods updated on or after December 31, 2026; older copies must be updated first.
 
 ## Installation
 
 1. Subscribe to the c6se mods you want. Then either:
    - subscribe to this mod on the Steam Workshop (link at the top of this page), or
-   - download `C6SEBridge-0.2.0.zip` from [Releases](https://github.com/bingyang1132/civ6-c6se-plugin-bridge/releases) and extract the `C6SEBridge` folder into the game's Mods folder (`Documents\My Games\Sid Meier's Civilization VI\Mods\`).
+   - download `C6SEBridge-0.3.0.zip` from [Releases](https://github.com/bingyang1132/civ6-c6se-plugin-bridge/releases) and extract the `C6SEBridge` folder into the game's Mods folder (`Documents\My Games\Sid Meier's Civilization VI\Mods\`). The result must be `Mods\C6SEBridge\C6SEBridge.modinfo`. With an extra folder level (for example `Mods\C6SEBridge-<version>\C6SEBridge\`) the loader does not find the plugin: the mod can be enabled but has no effect.
 2. In Additional Content, enable "c6se Plugin Bridge", the c6se mods you want and your Civ6DllLoader mods.
 3. Start a game (new or loaded). If the loader is not installed yet, the first time Civ6DllLoader installs itself and asks you to restart the game; restart once and that's it, the loader updates itself from then on. In the gear panel at the top right of the main menu, "enable GameCore plugins" must be ticked.
 4. Loader already installed (gear button at the top right of the main menu)? Quit the game completely after enabling and start it again.
@@ -40,8 +40,8 @@ You do not need to disable the c6se mods: with them enabled together with this m
 
 Log: `%LOCALAPPDATA%\Firaxis Games\Sid Meier's Civilization VI\Logs\C6SEBridge.log` (the same lines also go to `Civ6DllLoader_Loader.log` in the same folder, prefixed `[C6SEBridge]`).
 
-- Normally each game has a line `===== C6SEBridge 0.2.0: OnLoad =====`, one line `accept …` per loaded plugin, and one line `skip …: mod … not active in this game` per plugin of a mod not enabled in this game.
-- When it does nothing there is a line `NOT hosting c6se plugins - …` followed by the reason.
+- Normally each game has a line `===== C6SEBridge 0.3.0: OnLoad =====`, and one line `c6se folder …` per c6se plugin folder: `active; left to the shell` for a mod enabled in this game, `not active in this game; its DLLs are hidden from the shell` for a mod that is not.
+- When it does nothing there is a line `NOT running the c6se shell - …` followed by the reason.
 
 ## Compatibility and notes
 
@@ -53,7 +53,7 @@ Log: `%LOCALAPPDATA%\Firaxis Games\Sid Meier's Civilization VI\Logs\C6SEBridge.l
 
 ## Thanks
 
-- The c6se plugin shell, Workable 4th Ring (四环上人口) and Policy Obsolescence Tweaks (政策卡过期修复) are the work of PhantomJ_M; this mod runs his plugins. Thanks to PhantomJ_M.
+- The c6se plugin shell, Workable 4th Ring (四环上人口) and Policy Obsolescence Tweaks (政策卡过期修复) are the work of PhantomJ_M; this mod runs that shell and those plugins. Thanks to PhantomJ_M.
 - Thanks to [sociometry](https://github.com/sociometry), the author of Civ6DllLoader. The shell and the runtime are included with the loader author's permission (unchanged, see [THIRD_PARTY_Civ6DllLoader.txt](THIRD_PARTY_Civ6DllLoader.txt)): <https://github.com/sociometry/Civ6DllLoader>.
 - Thanks to Claude for its help. This credit is for the work itself and is not an endorsement of any company.
 
@@ -71,7 +71,7 @@ build.cmd <extracted folder>\SDK
 
 | Path | Contents |
 |---|---|
-| `src/` | plugin source, the data structures of the c6se plugin interface, version resource |
+| `src/` | plugin source, version resource |
 | `mod/` | mod folder template: modinfo, `Config/C6SEBridge_LoaderShell.sql` for the loader |
 | `build.cmd` | builds and assembles the mod folder |
 

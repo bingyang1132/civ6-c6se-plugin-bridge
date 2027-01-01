@@ -1,6 +1,6 @@
 @echo off
 rem ==========================================================================
-rem  c6se Plugin Bridge / c6se 插件桥接 0.2.0
+rem  c6se Plugin Bridge / c6se 插件桥接 0.3.0
 rem  Builds the plugin (a Civ6DllLoader GameCore plugin that hosts c6se plugins)
 rem  and assembles the mod folder.
 rem
